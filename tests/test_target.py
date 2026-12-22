@@ -12,7 +12,7 @@ import requests
 import responses
 
 from target_workday.client import NS, SOAP, WD
-from target_workday.sinks import JOURNAL_SCHEMA
+from target_workday.sinks import JOURNAL_SCHEMA, SUPPLIER_INVOICE_SCHEMA
 from target_workday.target import TargetWorkday
 
 CONFIG = {
@@ -94,7 +94,7 @@ def run_target(tmp_path, monkeypatch, capsys):
         TargetWorkday, "incremental_target_state_path", str(tmp_path / "prior.json")
     )
 
-    def run(records=None, prior=None, snapshot=None, config=None):
+    def run(records=None, prior=None, snapshot=None, config=None, stream="accounting_journals"):
         path = tmp_path / "prior.json"
         if prior is None:
             path.unlink(missing_ok=True)
@@ -103,16 +103,17 @@ def run_target(tmp_path, monkeypatch, capsys):
         if snapshot:
             (tmp_path / "accounting_journals_demo.snapshot.csv").write_text(snapshot)
         target = TargetWorkday(config={**CONFIG, **(config or {})})
+        schema = JOURNAL_SCHEMA if stream == "accounting_journals" else SUPPLIER_INVOICE_SCHEMA
         messages = [
             {
                 "type": "SCHEMA",
-                "stream": "accounting_journals",
-                "schema": JOURNAL_SCHEMA,
+                "stream": stream,
+                "schema": schema,
                 "key_properties": ["externalId"],
             }
         ]
         messages += [
-            {"type": "RECORD", "stream": "accounting_journals", "record": record}
+            {"type": "RECORD", "stream": stream, "record": record}
             for record in (records if records is not None else [copy.deepcopy(RECORD)])
         ]
         capsys.readouterr()
@@ -343,3 +344,131 @@ def test_invalid_amounts_fail_before_network(run_target, change):
     assert state["summary"]["accounting_journals"]["fail"] == 1
     assert state["bookmarks"]["accounting_journals"][0]["externalId"] == RECORD["externalId"]
     assert not responses.calls
+
+
+INVOICE_URL = CONFIG["host"] + "/ccx/service/demo/Resource_Management/v48.0"
+INVOICE = {
+    "externalId": "ottimate-177744917",
+    "company_id": "100",
+    "supplier_id": "S-0002",
+    "currency": "USD",
+    "invoice_date": "2026-12-19",
+    "due_date": "2027-01-18",
+    "invoice_number": "SBX-PDF-2002",
+    "lines": [
+        {
+            "spend_category_id": "OFFICE_SUPPLIES",
+            "description": "Sample <item> & 1A",
+            "quantity": "2",
+            "unit_cost": "11.25",
+            "amount": "22.50",
+            "cost_center_id": "34000",
+        },
+        {"spend_category_id": "RENT", "amount": 42.75},
+    ],
+}
+
+
+def invoice_id(record=INVOICE):
+    """Independent construction of the documented remote identity."""
+    scope = json.dumps(["demo", record["company_id"], record["externalId"]], separators=(",", ":"))
+    return "HG_" + hashlib.sha256(scope.encode()).hexdigest()
+
+
+def invoice_not_found():
+    message = escape(
+        f"Invalid ID value.  '{invoice_id()}' is not a valid ID value for type = "
+        "'Supplier_Invoice_Reference_ID'"
+    )
+    return soap(f"""<s:Fault><faultstring>{message}</faultstring><detail><w:Validation_Fault>
+    <w:Validation_Error><w:Message>{message}</w:Message>
+    <w:Xpath>/ns2:Get_Supplier_Invoices_Request[1]/ns2:Request_References[1]/ns2:Supplier_Invoice_Reference[1]</w:Xpath>
+    </w:Validation_Error></w:Validation_Fault></detail></s:Fault>""")
+
+
+def invoice_found(supplier="S-0002"):
+    return soap(f"""<w:Get_Supplier_Invoices_Response><w:Response_Data><w:Supplier_Invoice>
+    <w:Supplier_Invoice_Reference><w:ID w:type="WID">invoice-wid</w:ID></w:Supplier_Invoice_Reference>
+    <w:Supplier_Invoice_Data><w:Supplier_Invoice_ID>{invoice_id()}</w:Supplier_Invoice_ID>
+    <w:Company_Reference><w:ID w:type="Company_Reference_ID">100</w:ID></w:Company_Reference>
+    <w:Supplier_Reference><w:ID w:type="Supplier_ID">{supplier}</w:ID></w:Supplier_Reference>
+    </w:Supplier_Invoice_Data></w:Supplier_Invoice></w:Response_Data></w:Get_Supplier_Invoices_Response>""")
+
+
+def invoice_created():
+    return soap("""<w:Submit_Supplier_Invoice_Response><w:Supplier_Invoice_Reference>
+    <w:ID w:type="WID">invoice-wid</w:ID></w:Supplier_Invoice_Reference>
+    </w:Submit_Supplier_Invoice_Response>""")
+
+
+@responses.activate
+def test_create_draft_supplier_invoice_coded_by_spend_category(run_target):
+    responses.post(INVOICE_URL, status=500, body=invoice_not_found())
+    responses.post(INVOICE_URL, body=invoice_created())
+    state = run_target([copy.deepcopy(INVOICE)], stream="supplier_invoices")
+    (bookmark,) = state["bookmarks"]["supplier_invoices"]
+    assert (bookmark["id"], bookmark["externalId"], bookmark["success"]) == (
+        "invoice-wid",
+        "ottimate-177744917",
+        True,
+    )
+    submit = ET.fromstring(responses.calls[1].request.body).find(
+        "soap:Body/wd:Submit_Supplier_Invoice_Request", NS
+    )
+    assert submit.get(f"{{{WD}}}Add_Only") == "true"
+    data = submit.find("wd:Supplier_Invoice_Data", NS)
+    assert data.findtext("wd:Supplier_Invoice_ID", namespaces=NS) == invoice_id()
+    assert data.findtext("wd:Submit", namespaces=NS) == "false"
+    assert data.findtext("wd:Suppliers_Invoice_Number", namespaces=NS) == "SBX-PDF-2002"
+    assert data.findtext("wd:Due_Date_Override", namespaces=NS) == "2027-01-18"
+    assert data.find("wd:Supplier_Reference/wd:ID", NS).get(f"{{{WD}}}type") == "Supplier_ID"
+    lines = data.findall("wd:Invoice_Line_Replacement_Data", NS)
+    assert [line.findtext("wd:Extended_Amount", namespaces=NS) for line in lines] == [
+        "22.50",
+        "42.75",
+    ]
+    assert lines[0].findtext("wd:Item_Description", namespaces=NS) == "Sample <item> & 1A"
+    assert [
+        (node.get(f"{{{WD}}}type"), node.text)
+        for line in lines
+        for path in ("wd:Spend_Category_Reference/wd:ID", "wd:Worktags_Reference/wd:ID")
+        for node in line.findall(path, NS)
+    ] == [
+        ("Spend_Category_ID", "OFFICE_SUPPLIES"),
+        ("Cost_Center_Reference_ID", "34000"),
+        ("Spend_Category_ID", "RENT"),
+    ]
+
+
+@responses.activate
+def test_existing_supplier_invoice_is_skipped_and_mismatch_fails(run_target):
+    responses.post(INVOICE_URL, body=invoice_found())
+    state = run_target([copy.deepcopy(INVOICE)], stream="supplier_invoices")
+    assert state["summary"]["supplier_invoices"]["existing"] == 1
+    assert state["bookmarks"]["supplier_invoices"][0]["id"] == "invoice-wid"
+
+    responses.replace(responses.POST, INVOICE_URL, body=invoice_found(supplier="S-0099"))
+    state = run_target([copy.deepcopy(INVOICE)], stream="supplier_invoices")
+    assert state["summary"]["supplier_invoices"]["fail"] == 1
+    assert "does not match" in state["bookmarks"]["supplier_invoices"][0]["error"]
+    assert all(b"Submit_Supplier_Invoice" not in call.request.body for call in responses.calls)
+
+
+@responses.activate
+def test_lost_invoice_response_reconciles_without_resubmitting(run_target):
+    responses.post(INVOICE_URL, status=500, body=invoice_not_found())
+    responses.post(INVOICE_URL, status=504, body="gateway timeout")
+    responses.post(INVOICE_URL, body=invoice_found())
+    state = run_target([copy.deepcopy(INVOICE)], stream="supplier_invoices")
+    assert state["summary"]["supplier_invoices"]["existing"] == 1
+    submits = [c for c in responses.calls if b"Submit_Supplier_Invoice" in c.request.body]
+    assert len(submits) == 1
+
+
+def test_invalid_invoice_amount_fails_before_any_request(run_target):
+    bad = copy.deepcopy(INVOICE)
+    bad["lines"][1]["amount"] = "1.0000001"
+    with responses.RequestsMock() as mock:
+        state = run_target([bad], stream="supplier_invoices")
+        assert len(mock.calls) == 0
+    assert state["summary"]["supplier_invoices"]["fail"] == 1

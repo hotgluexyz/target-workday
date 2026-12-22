@@ -2,12 +2,12 @@
 
 from hotglue_singer_sdk.target_sdk.target import TargetHotglue
 
-from target_workday.sinks import AccountingJournalsSink
+from target_workday.sinks import AccountingJournalsSink, SupplierInvoicesSink
 
 
 class TargetWorkday(TargetHotglue):
     name = "target-workday"
-    SINK_TYPES = [AccountingJournalsSink]
+    SINK_TYPES = [AccountingJournalsSink, SupplierInvoicesSink]
     MAX_PARALLELISM = 1
     config_jsonschema = {
         "type": "object",
@@ -22,9 +22,11 @@ class TargetWorkday(TargetHotglue):
     }
 
     def get_sink_class(self, stream_name):
-        if stream_name != AccountingJournalsSink.name:
-            raise ValueError(f"Unsupported stream: {stream_name}; expected accounting_journals")
-        return AccountingJournalsSink
+        for sink in self.SINK_TYPES:
+            if sink.name == stream_name:
+                return sink
+        names = ", ".join(sink.name for sink in self.SINK_TYPES)
+        raise ValueError(f"Unsupported stream: {stream_name}; expected one of {names}")
 
 
 if __name__ == "__main__":

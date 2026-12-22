@@ -1,6 +1,7 @@
 # target-workday
 
-Hotglue Singer target for **create-only Workday Finance accounting journals**, using
+Hotglue Singer target for **create-only Workday Finance accounting journals and supplier
+invoices**, using
 the SOAP `Financial_Management` service and WS-Security UsernameToken authentication.
 Built for the Corpay demo in HGI-11627. No REST API or OAuth setup is needed.
 
@@ -162,6 +163,38 @@ timeout, connection error, malformed response, or 5xx **never automatically repl
 the submission**: the target first reconciles remotely by the stable journal ID.
 An unresolved outcome is a failed bookmark, not an assumed success. Inspect Workday
 before retrying such a record; retries retain the same create-only ID.
+
+## Supplier invoices
+
+The `supplier_invoices` stream creates one supplier invoice per source invoice through
+`Resource_Management/Submit_Supplier_Invoice`. Like journals, invoices are created as
+drafts unless `submit_for_approval` is true. Existing invoices are skipped, never updated.
+Workday codes supplier invoice lines by spend category; the line schema has no ledger
+account. A cost center can be added as a line worktag.
+
+| Field | Required | Workday field |
+| --- | --- | --- |
+| `externalId` | yes | Part of `Supplier_Invoice_ID` (see below) |
+| `company_id` | yes | `Company_Reference` (`Company_Reference_ID`) |
+| `supplier_id` | yes | `Supplier_Reference` (`Supplier_ID`) |
+| `currency` | yes | `Currency_Reference` (`Currency_ID`) |
+| `invoice_date` | yes | `Invoice_Date` (YYYY-MM-DD) |
+| `due_date` | no | `Due_Date_Override` |
+| `invoice_number` | no | `Suppliers_Invoice_Number` (the supplier's own number) |
+| `memo`, `document_link` | no | `Memo`, `Document_Link` |
+| `lines[].spend_category_id` | yes | `Spend_Category_Reference` (`Spend_Category_ID`) |
+| `lines[].amount` | yes | `Extended_Amount` |
+| `lines[].quantity`, `unit_cost`, `description`, `memo` | no | `Quantity`, `Unit_Cost`, `Item_Description`, `Memo` |
+| `lines[].cost_center_id` | no | `Worktags_Reference` (`Cost_Center_Reference_ID`) |
+
+`Supplier_Invoice_ID` is `HG_` plus SHA-256 of `[tenant, company_id, externalId]`, the
+same scheme as journals. The target looks it up with `Get_Supplier_Invoices` before
+creating, submits with `Add_Only=true`, and reconciles by that ID instead of resubmitting
+after an unclear write. An existing invoice with a different company or supplier fails.
+
+The integration user needs Get and Put access to supplier invoices
+(typically the "Process: Supplier Invoice - Core" domain). Without Put access, Workday
+returns "The task submitted is not authorized" and nothing is created.
 
 ## Development and validation status
 

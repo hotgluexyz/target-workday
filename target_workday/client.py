@@ -50,10 +50,25 @@ class WorkdayRetry(Retry):
     RETRY_AFTER_STATUS_CODES = frozenset({429})
 
 
-class WorkdayClient:
-    """WS-Security UsernameToken client for Financial_Management."""
+def missing(error, value, id_type, request_name, reference_name):
+    """True only for Workday's exact "invalid ID" fault on this one reference.
 
-    def __init__(self, config):
+    Verified against the sandbox. Permission and other faults must not read as absent.
+    """
+    expected = f"Invalid ID value.  '{value}' is not a valid ID value for type = '{id_type}'"
+    return bool(error.validation_errors) and all(
+        message == expected
+        and path
+        and f"{request_name}[1]" in path
+        and path.endswith(f"{reference_name}[1]")
+        for message, path in error.validation_errors
+    )
+
+
+class WorkdayClient:
+    """WS-Security UsernameToken client for one Workday SOAP service."""
+
+    def __init__(self, config, service="Financial_Management"):
         self.config = config
         host = config["host"].rstrip("/")
         parsed = urlsplit(host)
@@ -68,7 +83,7 @@ class WorkdayClient:
             raise ValueError("host must be an HTTPS origin without a path or credentials")
         self.url = (
             f"{host}/ccx/service/{quote(config['tenant'], safe='')}/"
-            f"Financial_Management/{quote(config['api_version'], safe='')}"
+            f"{service}/{quote(config['api_version'], safe='')}"
         )
 
     def envelope(self, request):
@@ -165,15 +180,12 @@ class WorkdayClient:
         try:
             response = self.call("Get_Journals", request)
         except WorkdayError as error:
-            # Verified against the sandbox. Only this exact, reference-specific
-            # validation fault means absent; permissions/other faults must fail.
-            expected = f"Invalid ID value.  '{journal_id}' is not a valid ID value for type = 'Accounting_Journal_ID'"
-            if error.validation_errors and all(
-                message == expected
-                and path
-                and "Get_Journals_Request[1]" in path
-                and path.endswith("JournalEntryReference[1]")
-                for message, path in error.validation_errors
+            if missing(
+                error,
+                journal_id,
+                "Accounting_Journal_ID",
+                "Get_Journals_Request",
+                "JournalEntryReference",
             ):
                 return None
             raise
@@ -189,4 +201,41 @@ class WorkdayClient:
             "id": ref["WID"],
             "company_id": ids(data, "wd:Company_Reference").get("Company_Reference_ID"),
             "externalId": data.findtext("wd:External_Reference_ID", namespaces=NS),
+        }
+
+    def find_supplier_invoice(self, invoice_id):
+        """Exact lookup by Supplier_Invoice_ID; None only when Workday says it is absent."""
+        request = self.request("Get_Supplier_Invoices")
+        reference(
+            element(request, "Request_References"),
+            "Supplier_Invoice_Reference",
+            invoice_id,
+            "Supplier_Invoice_Reference_ID",
+        )
+        try:
+            response = self.call("Get_Supplier_Invoices", request)
+        except WorkdayError as error:
+            if missing(
+                error,
+                invoice_id,
+                "Supplier_Invoice_Reference_ID",
+                "Get_Supplier_Invoices_Request",
+                "Supplier_Invoice_Reference",
+            ):
+                return None
+            raise
+        invoices = response.findall("wd:Response_Data/wd:Supplier_Invoice", NS)
+        if len(invoices) != 1:
+            raise WorkdayError("Get_Supplier_Invoices: exact lookup did not return one invoice")
+        invoice = invoices[0]
+        ref = ids(invoice, "wd:Supplier_Invoice_Reference")
+        data = invoice.find("wd:Supplier_Invoice_Data", NS)
+        if data is None or not ref.get("WID"):
+            raise WorkdayError("Get_Supplier_Invoices: incomplete invoice identity")
+        if data.findtext("wd:Supplier_Invoice_ID", namespaces=NS) != invoice_id:
+            raise WorkdayError("Get_Supplier_Invoices: mismatched invoice identity")
+        return {
+            "id": ref["WID"],
+            "company_id": ids(data, "wd:Company_Reference").get("Company_Reference_ID"),
+            "supplier_id": ids(data, "wd:Supplier_Reference").get("Supplier_ID"),
         }
