@@ -192,3 +192,164 @@ class AccountingJournalsSink(HotglueSink):
             if existing:
                 return self.existing_result(existing, record)
             raise error
+
+
+INVOICE_LINE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["spend_category_id", "amount"],
+    "properties": {
+        "spend_category_id": STRING,
+        "amount": MONEY,
+        "quantity": MONEY,
+        "unit_cost": MONEY,
+        "description": {"type": "string"},
+        "memo": {"type": "string"},
+        "cost_center_id": STRING,
+    },
+}
+SUPPLIER_INVOICE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["externalId", "company_id", "supplier_id", "currency", "invoice_date", "lines"],
+    "properties": {
+        **{
+            key: STRING
+            for key in ("externalId", "company_id", "supplier_id", "currency", "invoice_date", "id")
+        },
+        "invoice_number": {"type": "string"},
+        "due_date": {"type": ["string", "null"]},
+        "memo": {"type": "string"},
+        "document_link": {"type": "string"},
+        "lines": {"type": "array", "minItems": 1, "items": INVOICE_LINE_SCHEMA},
+    },
+}
+
+
+def money(value, name):
+    """A nonnegative decimal with at most six places, kept exact as a string."""
+    amount = Decimal(str(value))
+    if (
+        not amount.is_finite()
+        or amount < 0
+        or amount.as_tuple().exponent < -6
+        or amount >= Decimal("1e20")
+    ):
+        raise ValueError(
+            f"{name} must be a nonnegative finite decimal with at most 6 decimal places"
+        )
+    return format(amount, "f")
+
+
+class SupplierInvoicesSink(HotglueSink):
+    """One supplier invoice per source invoice; existing invoices are never edited.
+
+    Lines are coded by spend category, with an optional cost center worktag.
+    """
+
+    name = "supplier_invoices"
+    endpoint = ""
+    unified_schema = None
+    allows_externalid = ["supplier_invoices"]
+
+    @property
+    def base_url(self):
+        return self.config["host"]
+
+    def preprocess_record(self, record, context):
+        jsonschema.validate(record, SUPPLIER_INVOICE_SCHEMA)
+        for key in ("invoice_date", "due_date"):
+            if record.get(key) and date.fromisoformat(record[key]).isoformat() != record[key]:
+                raise ValueError(f"{key} must use YYYY-MM-DD")
+        for line in record["lines"]:
+            for key in ("amount", "quantity", "unit_cost"):
+                if key in line:
+                    money(line[key], key)
+        return record
+
+    def invoice_id(self, record):
+        scope = [self.config["tenant"], record["company_id"], record["externalId"]]
+        return "HG_" + hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()
+
+    def invoice_request(self, client, record, invoice_id):
+        request = client.request("Submit_Supplier_Invoice", write=True)
+        element(element(request, "Business_Process_Parameters"), "Auto_Complete", "false")
+        data = element(request, "Supplier_Invoice_Data")
+        element(data, "Supplier_Invoice_ID", invoice_id)
+        element(data, "Submit", str(self.config["submit_for_approval"]).lower())
+        reference(data, "Company_Reference", record["company_id"], "Company_Reference_ID")
+        reference(data, "Currency_Reference", record["currency"], "Currency_ID")
+        reference(data, "Supplier_Reference", record["supplier_id"], "Supplier_ID")
+        element(data, "Invoice_Date", record["invoice_date"])
+        if record.get("due_date"):
+            element(data, "Due_Date_Override", record["due_date"])
+        if record.get("invoice_number"):
+            element(data, "Suppliers_Invoice_Number", record["invoice_number"])
+        if record.get("document_link"):
+            element(data, "Document_Link", record["document_link"])
+        if record.get("memo"):
+            element(data, "Memo", record["memo"])
+        for index, line in enumerate(record["lines"], 1):
+            entry = element(data, "Invoice_Line_Replacement_Data")
+            element(entry, "Line_Order", index)
+            if line.get("description"):
+                element(entry, "Item_Description", line["description"])
+            reference(
+                entry, "Spend_Category_Reference", line["spend_category_id"], "Spend_Category_ID"
+            )
+            for key, tag in (("quantity", "Quantity"), ("unit_cost", "Unit_Cost")):
+                if key in line:
+                    element(entry, tag, money(line[key], key))
+            element(entry, "Extended_Amount", money(line["amount"], "amount"))
+            if line.get("memo"):
+                element(entry, "Memo", line["memo"])
+            if line.get("cost_center_id"):
+                reference(
+                    entry, "Worktags_Reference", line["cost_center_id"], "Cost_Center_Reference_ID"
+                )
+        return request
+
+    def existing_result(self, existing, record):
+        if (
+            existing["company_id"] != record["company_id"]
+            or existing["supplier_id"] != record["supplier_id"]
+        ):
+            raise WorkdayError(
+                "Existing supplier invoice company or supplier does not match; refusing to write"
+            )
+        if record.get("id") and record["id"] != existing["id"]:
+            raise WorkdayError(
+                "Snapshot/explicit ID does not match the source-scoped invoice; refusing to write"
+            )
+        return existing["id"], True, {"existing": True}
+
+    def upsert_record(self, record, context):
+        client = WorkdayClient(self.config, service="Resource_Management")
+        invoice_id = self.invoice_id(record)
+        existing = client.find_supplier_invoice(invoice_id)
+        if existing:
+            return self.existing_result(existing, record)
+        if record.get("id"):
+            raise WorkdayError(
+                "Snapshot/explicit ID has no matching source-scoped invoice; refusing to create"
+            )
+        request = self.invoice_request(client, record, invoice_id)
+        try:
+            response = client.call("Submit_Supplier_Invoice", request, write=True)
+            remote = ids(response, "wd:Supplier_Invoice_Reference")
+            if not remote.get("WID"):
+                raise WorkdayError(
+                    "Submit_Supplier_Invoice: no WID returned; outcome may be unknown"
+                )
+            return remote["WID"], True, {}
+        except WorkdayError as error:
+            # A lost response may still have committed; never resubmit, reconcile by ID.
+            try:
+                existing = client.find_supplier_invoice(invoice_id)
+            except WorkdayError:
+                raise WorkdayError(
+                    f"{error}; reconciliation failed, inspect Workday before retrying"
+                ) from None
+            if existing:
+                return self.existing_result(existing, record)
+            raise error
